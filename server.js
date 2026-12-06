@@ -16,12 +16,51 @@ async function coinbasePrice(pair) {
   return parseFloat(d.data.amount);
 }
 
+// ─── Yahoo Finance fetch helper (commodities, sin key) ──────────────────────
+// Oro GC=F, plata SI=F, WTI CL=F, cobre HG=F (futuros, USD).
+// Último precio bueno en memoria: si Yahoo falla, se devuelve el
+// precio anterior; si nunca hubo uno, null (la UI muestra "—").
+// Nunca se devuelve un valor fijo viejo.
+const YAHOO_SYMBOLS = { XAU: "GC=F", XAG: "SI=F", WTI: "CL=F", CU: "HG=F" };
+const commodityCache = { XAU: null, XAG: null, WTI: null, CU: null };
+
+async function yahooPrice(symbol) {
+  const r = await fetch(
+    `https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?range=1d&interval=1d`,
+    { headers: { "User-Agent": "Mozilla/5.0" } },
+  );
+  if (!r.ok) throw new Error(`Yahoo ${symbol}: HTTP ${r.status}`);
+  const d = await r.json();
+  const price = d?.chart?.result?.[0]?.meta?.regularMarketPrice;
+  if (typeof price !== "number" || !Number.isFinite(price) || price <= 0) {
+    throw new Error(`Yahoo ${symbol}: sin precio válido`);
+  }
+  return price;
+}
+
+async function commodityPrices() {
+  await Promise.allSettled(
+    Object.entries(YAHOO_SYMBOLS).map(async ([id, symbol]) => {
+      commodityCache[id] = await yahooPrice(symbol);
+    }),
+  );
+  // Los que fallaron conservan el último precio bueno (o null).
+  return { ...commodityCache };
+}
+
 app.get("/api/prices", async (req, res) => {
   try {
     // ── 1. Forex — un solo fetch trae todo ───────────────────────────────────
     const fxR = await fetch("https://open.er-api.com/v6/latest/USD");
     const fx  = await fxR.json();
     const rates = fx.rates;
+
+    // ── 3. Commodities — Yahoo Finance (chart API, sin key) ─────────────────
+    // Precios reales de futuros: oro GC=F, plata SI=F, WTI CL=F, cobre
+    // HG=F. Sin valores fijos: si Yahoo falla se usa el último precio
+    // bueno en memoria; si nunca hubo uno, el precio es null y la UI
+    // muestra "—".
+    const commoditiesP = commodityPrices();
 
     // ── 2. Crypto — Coinbase ─────────────────────────────────────────────────
     const [btc, eth, sol, xrp, ada, doge, avax, dot] = await Promise.all([
@@ -34,17 +73,8 @@ app.get("/api/prices", async (req, res) => {
       coinbasePrice("AVAX-USD"),
       coinbasePrice("DOT-USD"),
     ]);
-
-    // ── 3. Commodities — metals-api.com (free tier) ──────────────────────────
-    // XAU y XAG vienen en la misma respuesta de open.er-api (sí los incluye)
-    // rates.XAU = onzas de oro por USD  →  invertir para obtener USD por onza
-    const xauUsd = rates.XAU ? 1 / rates.XAU : 2320;
-    const xagUsd = rates.XAG ? 1 / rates.XAG : 27.5;
-
-    // WTI y CU: no hay fuente gratis confiable sin API key
-    // Se dejan como aproximaciones actualizables manualmente o con futura API
-    const wtiUsd = 78.5;  // TODO: conectar a fuente real
-    const cuUsd  = 4.2;   // TODO: conectar a fuente real (precio por libra)
+    const { XAU: xauUsd, XAG: xagUsd, WTI: wtiUsd, CU: cuUsd } =
+      await commoditiesP;
 
     return res.json({
       prices: {
